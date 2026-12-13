@@ -125,15 +125,13 @@ through the identical pipeline with no hardware.
 
 - The core modules and the decimation/timestamp guarantees are covered by unit
   tests and an end-to-end pipeline test (`cargo test`).
-- The evdev backend **compiles against the real `evdev` API** but has not been
-  exercised against physical hardware in this repository's tests. Frame
-  assembly (accumulating `EV_ABS`/`EV_KEY` events and emitting at `SYN_REPORT`)
-  and the proximity gate (`BTN_TOOL_PEN`) are verified only by compilation.
-  First runtime validation should be against a real device or a `uinput`
-  synthetic pen.
-- evdev's `SYN_DROPPED` (kernel-side event loss) is currently ignored. On a real
-  capture it is a data-integrity signal worth surfacing alongside the ring's own
-  drop counter.
+- The evdev backend's frame assembly (accumulating `EV_ABS`/`EV_KEY` events and
+  emitting at `SYN_REPORT`, gated on `BTN_TOOL_PEN`) is unit tested on Linux.
+  Reading from a device is not covered by `cargo test`, and the backend has not
+  been exercised against physical hardware.
+- evdev's `SYN_DROPPED` (kernel-side event loss) is not surfaced. The `evdev`
+  crate resynchronises on its own and inserts synthetic events, which this
+  backend cannot tell apart from real ones.
 
 ### Deferred by scope
 
@@ -146,7 +144,7 @@ un-synchronized SPSC buffer pending that decision.
 
 ```
 cargo build          # core + evdev on Linux; core-only on macOS/Windows
-cargo test           # 9 tests: guarantees + pipeline
+cargo test           # guarantees, pipeline, and frame assembly (Linux)
 cargo clippy --all-targets -- -D warnings
 cargo fmt --all -- --check
 ```
