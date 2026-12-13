@@ -20,6 +20,22 @@
 //! from the device when the source is created. Without that, a pen already in
 //! proximity would be ignored until it left and came back.
 //!
+//! ## Kernel overruns
+//!
+//! If events are not read fast enough the kernel discards them and sends
+//! `SYN_DROPPED`. Following the kernel's input documentation, everything up to
+//! and including the next `SYN_REPORT` is thrown away and the current state is
+//! read back from the device. No frame is made up to fill the gap; each overrun
+//! is counted in [`EvdevSource::kernel_overruns`].
+//!
+//! The device is read through `RawDevice` for this reason: `evdev::Device`
+//! handles `SYN_DROPPED` itself and inserts synthetic events.
+//!
+//! ## Clock
+//!
+//! Event timestamps are switched to `CLOCK_MONOTONIC`, so that setting the wall
+//! clock cannot move source time backwards.
+//!
 //! ## Proximity gate
 //!
 //! `BTN_TOOL_PEN` is non-zero while a tool is in proximity and 0 when it
@@ -33,11 +49,20 @@
 
 use crate::sample::{PenButtons, PenPayload};
 use crate::source::{Source, SourceFrame};
-use evdev::{AbsoluteAxisCode, Device, EventSummary, InputEvent, KeyCode, SynchronizationCode};
+use evdev::raw_stream::RawDevice;
+use evdev::{
+    AbsoluteAxisCode, AttributeSetRef, Device, EventSummary, InputEvent, KeyCode,
+    SynchronizationCode,
+};
+use nix::libc;
 use std::collections::VecDeque;
 use std::io;
+use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
+
+// EVIOCSCLOCKID from <linux/input.h>; `evdev` does not expose it.
+nix::ioctl_write_ptr!(eviocsclockid, b'E', 0xa0, libc::c_int);
 
 /// Mutable pen state accumulated across evdev events between `SYN_REPORT`s.
 #[derive(Debug, Clone, Copy, Default)]
@@ -76,6 +101,10 @@ struct FrameAssembler {
     origin: Option<SystemTime>,
     /// Completed frames not yet handed to the caller, oldest first.
     ready: VecDeque<SourceFrame>,
+    /// Set from `SYN_DROPPED` until the next `SYN_REPORT`.
+    discarding: bool,
+    /// Number of `SYN_DROPPED` events seen.
+    overruns: u64,
 }
 
 impl FrameAssembler {
@@ -103,7 +132,41 @@ impl FrameAssembler {
         }
     }
 
-    fn push(&mut self, event: InputEvent) {
+    /// Replace the pen state with values read from the device.
+    fn seed(
+        &mut self,
+        keys: impl IntoIterator<Item = KeyCode>,
+        axes: impl IntoIterator<Item = (AbsoluteAxisCode, i32)>,
+    ) {
+        self.state = PenState::default();
+        for key in keys {
+            self.set_key(key, true);
+        }
+        for (axis, value) in axes {
+            self.set_axis(axis, value);
+        }
+    }
+
+    /// Process one event. Returns `true` when an overrun has just been skipped
+    /// past and the caller must [`seed`](Self::seed) from the device before
+    /// pushing anything else.
+    #[must_use]
+    fn push(&mut self, event: InputEvent) -> bool {
+        if let EventSummary::Synchronization(_, SynchronizationCode::SYN_DROPPED, _) =
+            event.destructure()
+        {
+            self.overruns += 1;
+            self.discarding = true;
+            return false;
+        }
+        if self.discarding {
+            let done = matches!(
+                event.destructure(),
+                EventSummary::Synchronization(_, SynchronizationCode::SYN_REPORT, _)
+            );
+            self.discarding = !done;
+            return done;
+        }
         match event.destructure() {
             EventSummary::AbsoluteAxis(_, code, value) => self.set_axis(code, value),
             EventSummary::Key(_, code, value) => self.set_key(code, value != 0),
@@ -123,22 +186,23 @@ impl FrameAssembler {
             }
             _ => {}
         }
+        false
     }
 
     /// Convert a kernel event timestamp to source-relative time, fixing the
     /// origin on first use.
     fn source_time(&mut self, ts: SystemTime) -> Duration {
         let origin = *self.origin.get_or_insert(ts);
-        // Kernel event times are monotonic-ish within a device; if a stamp ever
-        // precedes the origin, clamp to zero rather than panic on the SystemTime
-        // subtraction.
+        // `ts` is a monotonic reading that `evdev` wraps in a `SystemTime`; only
+        // differences mean anything. Clamp rather than panic if one ever
+        // precedes the origin.
         ts.duration_since(origin).unwrap_or(Duration::ZERO)
     }
 }
 
 /// A [`Source`] reading pen frames from an evdev device.
 pub struct EvdevSource {
-    device: Device,
+    device: RawDevice,
     assembler: FrameAssembler,
 }
 
@@ -146,32 +210,35 @@ impl EvdevSource {
     /// Open a specific event device, e.g. `/dev/input/event5`. Use
     /// [`find_pen`](Self::find_pen) to locate the pen device automatically.
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
-        let device = Device::open(path)?;
+        let device = RawDevice::open(path)?;
         Self::from_device(device)
     }
 
-    /// Wrap an already opened device, reading its current key and axis values.
-    pub fn from_device(device: Device) -> io::Result<Self> {
+    /// Wrap an already opened device: switch its timestamps to the monotonic
+    /// clock and read its current key and axis values.
+    pub fn from_device(device: RawDevice) -> io::Result<Self> {
+        let clock: libc::c_int = libc::CLOCK_MONOTONIC;
+        // SAFETY: the descriptor is open for the lifetime of `device`, and the
+        // kernel only reads one `int` through the pointer.
+        unsafe { eviocsclockid(device.as_raw_fd(), &clock) }?;
         let mut assembler = FrameAssembler::default();
-        for key in device.get_key_state()?.iter() {
-            assembler.set_key(key, true);
-        }
-        if let Some(axes) = device.supported_absolute_axes() {
-            let values = device.get_abs_state()?;
-            for axis in axes.iter() {
-                assembler.set_axis(axis, values[usize::from(axis.0)].value);
-            }
-        }
+        seed_from(&device, &mut assembler)?;
         Ok(Self { device, assembler })
+    }
+
+    /// Times the kernel reported discarding events because they were not read
+    /// fast enough. Each one is a gap of unknown length in the frames.
+    pub fn kernel_overruns(&self) -> u64 {
+        self.assembler.overruns
     }
 
     /// Enumerate input devices and return the first that looks like a tablet pen
     /// — i.e. it reports `ABS_X`, `ABS_Y`, `ABS_PRESSURE`, and `BTN_TOOL_PEN`.
     /// Returns `Ok(None)` if no such device is present.
     pub fn find_pen() -> io::Result<Option<Self>> {
-        for (_path, device) in evdev::enumerate() {
+        for (path, device) in evdev::enumerate() {
             if Self::is_pen(&device) {
-                return Self::from_device(device).map(Some);
+                return Self::open(path).map(Some);
             }
         }
         Ok(None)
@@ -195,6 +262,19 @@ impl EvdevSource {
     }
 }
 
+/// Load the device's current key and axis values into the assembler.
+fn seed_from(device: &RawDevice, assembler: &mut FrameAssembler) -> io::Result<()> {
+    let keys = device.get_key_state()?;
+    let values = device.get_abs_state()?;
+    let axes = device
+        .supported_absolute_axes()
+        .into_iter()
+        .flat_map(AttributeSetRef::iter)
+        .map(|axis| (axis, values[usize::from(axis.0)].value));
+    assembler.seed(keys.iter(), axes);
+    Ok(())
+}
+
 impl Source for EvdevSource {
     fn next_frame(&mut self) -> io::Result<Option<SourceFrame>> {
         loop {
@@ -203,8 +283,11 @@ impl Source for EvdevSource {
             }
             // Blocks until events arrive. The whole batch is consumed here:
             // stopping partway would leave frames waiting on the next read.
-            for event in self.device.fetch_events()? {
-                self.assembler.push(event);
+            let events: Vec<InputEvent> = self.device.fetch_events()?.collect();
+            for event in events {
+                if self.assembler.push(event) {
+                    seed_from(&self.device, &mut self.assembler)?;
+                }
             }
         }
     }
@@ -229,7 +312,7 @@ mod tests {
 
     fn feed(assembler: &mut FrameAssembler, events: &[InputEvent]) -> Vec<i32> {
         for &event in events {
-            assembler.push(event);
+            assert!(!assembler.push(event), "unexpected resync request");
         }
         assembler
             .ready
@@ -270,12 +353,30 @@ mod tests {
     #[test]
     fn seeded_state_is_used_before_any_change_is_reported() {
         let mut a = FrameAssembler::default();
-        a.set_key(KeyCode::BTN_TOOL_PEN, true);
-        a.set_axis(AbsoluteAxisCode::ABS_X, 40);
-        a.push(pressure(5));
-        a.push(report());
+        a.seed([KeyCode::BTN_TOOL_PEN], [(AbsoluteAxisCode::ABS_X, 40)]);
+        assert!(!a.push(pressure(5)));
+        assert!(!a.push(report()));
         let frame = a.ready.pop_front().unwrap();
         assert_eq!((frame.payload.x, frame.payload.pressure), (40, 5));
         assert_eq!(frame.payload.tilt_x, None);
+    }
+
+    #[test]
+    fn an_overrun_discards_the_partial_packet_and_asks_for_a_resync() {
+        let mut a = FrameAssembler::default();
+        assert_eq!(feed(&mut a, &[proximity(1), pressure(1), report()]), [1]);
+
+        let dropped = *SynchronizationEvent::new(SynchronizationCode::SYN_DROPPED, 0);
+        assert!(!a.push(dropped));
+        assert!(!a.push(pressure(99)));
+        assert!(a.push(report()));
+        assert!(a.ready.is_empty());
+        assert_eq!(a.overruns, 1);
+
+        a.seed(
+            [KeyCode::BTN_TOOL_PEN],
+            [(AbsoluteAxisCode::ABS_PRESSURE, 3)],
+        );
+        assert_eq!(feed(&mut a, &[report()]), [3]);
     }
 }
