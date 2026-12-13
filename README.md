@@ -129,9 +129,10 @@ through the identical pipeline with no hardware.
   emitting at `SYN_REPORT`, gated on `BTN_TOOL_PEN`) is unit tested on Linux.
   Reading from a device is not covered by `cargo test`, and the backend has not
   been exercised against physical hardware.
-- evdev's `SYN_DROPPED` (kernel-side event loss) is not surfaced. The `evdev`
-  crate resynchronises on its own and inserts synthetic events, which this
-  backend cannot tell apart from real ones.
+- Kernel-side event loss (`SYN_DROPPED`) is counted in
+  `EvdevSource::kernel_overruns()`. The partial packet is discarded and state is
+  read back from the device; no samples are synthesised.
+- Source timestamps come from `CLOCK_MONOTONIC`.
 
 ### Deferred by scope
 
