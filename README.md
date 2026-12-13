@@ -55,7 +55,7 @@ See `decimate.rs`.
 
 ## Architecture
 
-```
+```text
 Source ──frames──▶ Recorder ──▶ DecimationGate (source-time admission)
                        │
                        ├─ Session/Clock  (host ingest timestamp at enqueue)
@@ -72,6 +72,7 @@ Source ──frames──▶ Recorder ──▶ DecimationGate (source-time admi
 | `source`          | The `Source` trait seam + an in-memory `ReplaySource`       |
 | `evdev_source`    | Real evdev backend (Linux only, compiled out elsewhere)     |
 | `recorder`        | Wires source → gate → dual-clock stamp → ring               |
+| `reader`          | Runs a source on its own thread and hands samples out       |
 
 ### Ring overrun policy
 
@@ -93,33 +94,38 @@ core-plus-evdev build on Linux. The CI matrix checks all three.
 ```rust
 use tabletcore::clock::{MonotonicClock, Session};
 use tabletcore::decimate::DecimationGate;
+use tabletcore::reader;
 use tabletcore::recorder::Recorder;
 use tabletcore::ring::SampleRing;
+use tabletcore::source::ReplaySource;
 
-let session = Session::start(MonotonicClock::new());
-let mut recorder = Recorder::new(
-    session,
-    DecimationGate::default_interval(), // 10 ms
-    SampleRing::new(1024),
-);
+fn main() -> std::io::Result<()> {
+    let recorder = Recorder::new(
+        Session::start(MonotonicClock::new()),
+        DecimationGate::default_interval(), // 10 ms
+        SampleRing::new(1024),
+    );
 
-// Drive it with any Source. On Linux, locate the pen automatically:
-# #[cfg(target_os = "linux")]
-# fn run(recorder: &mut tabletcore::recorder::Recorder<tabletcore::clock::MonotonicClock>)
-#     -> std::io::Result<()> {
-use tabletcore::evdev_source::EvdevSource;
-
-if let Some(mut source) = EvdevSource::find_pen()? {
-    while let Some(_outcome) = recorder.run_once(&mut source)? {
-        // drain recorder.ring_mut() as samples accumulate
+    // Any `Source` works; on Linux, `EvdevSource::find_pen` locates a tablet.
+    let reader = reader::spawn(recorder, ReplaySource::new(Vec::new()))?;
+    while let Some(sample) = reader.recv()? {
+        println!("{sample:?}");
     }
+    Ok(())
 }
-# Ok(())
-# }
 ```
 
-For tests and offline replay, `ReplaySource` feeds a fixed list of frames
-through the identical pipeline with no hardware.
+[`examples/record.rs`](examples/record.rs) records from a real pen:
+
+```sh
+cargo run --example record
+```
+
+`Recorder::keep_button_changes` additionally stores any frame whose touch or
+stylus buttons changed, even inside the decimation interval. It is off by
+default. After a device reconnects, call `reader::spawn` again with the recorder
+from `into_recorder`, or call `Recorder::reset_source` if you drive the recorder
+yourself. Source timestamps restart at zero; ingest timestamps carry on.
 
 ## Status
 
@@ -136,16 +142,19 @@ through the identical pipeline with no hardware.
 
 ### Deferred by scope
 
-Persistence format (the original `.mat` output is not reimplemented), the
-consumer/experiment loop and its IPC, and the concurrency scheme for the handoff
-between an evdev read thread and a drain are open. The ring is intentionally an
-un-synchronized SPSC buffer pending that decision.
+Persistence format (the original `.mat` output is not reimplemented) and the
+consumer/experiment loop and its IPC are open. Stopping a reader thread takes
+effect only when its source next returns.
+
+The original Windows/MATLAB implementation is kept at the
+[`legacy-windows-impl`](https://github.com/muratcanozdemir/TabletIntegration/tree/legacy-windows-impl)
+tag.
 
 ## Building
 
-```
+```sh
 cargo build          # core + evdev on Linux; core-only on macOS/Windows
-cargo test           # guarantees, pipeline, and frame assembly (Linux)
+cargo test           # unit tests and the README example
 cargo clippy --all-targets -- -D warnings
 cargo fmt --all -- --check
 ```
@@ -154,4 +163,5 @@ MSRV is 1.85 (the floor for the 2024 edition).
 
 ## License
 
-Dual-licensed under MIT or Apache-2.0.
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your
+option.

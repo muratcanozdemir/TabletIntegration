@@ -29,6 +29,11 @@ pub struct SourceFrame {
 /// `Err` on a backend I/O error.
 pub trait Source {
     fn next_frame(&mut self) -> std::io::Result<Option<SourceFrame>>;
+
+    /// Times the backend lost input before it could be read.
+    fn overruns(&self) -> u64 {
+        0
+    }
 }
 
 /// A deterministic in-memory source that replays a fixed list of frames. Used

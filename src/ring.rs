@@ -26,8 +26,8 @@ use std::collections::VecDeque;
 ///
 /// Not internally synchronised: intended to sit behind whatever handoff the
 /// caller chooses (channel, mutex, lock-free wrapper). Kept deliberately simple
-/// so the guarantee tests exercise buffer *semantics*, not a concurrency scheme
-/// that is still an open design decision.
+/// so the guarantee tests exercise buffer *semantics*; see [`crate::reader`] for
+/// the threaded handoff.
 #[derive(Debug)]
 pub struct SampleRing {
     buf: VecDeque<Sample>,
