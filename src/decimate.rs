@@ -90,6 +90,19 @@ impl DecimationGate {
         }
     }
 
+    /// Admit a sample regardless of the interval, for samples that must not be
+    /// decimated. Like [`admit`](Self::admit), follow with `commit` or `abort`.
+    pub fn force_admit(&mut self, source_time: Duration) {
+        self.pending = Some(source_time);
+    }
+
+    /// Forget the last stored sample, so the next one is admitted. Needed when
+    /// the source changes and its clock restarts.
+    pub fn reset(&mut self) {
+        self.last_stored = None;
+        self.pending = None;
+    }
+
     /// Confirm that the admitted sample was stored. Advances the reference to
     /// the admitted sample's source time. No-op if nothing is pending.
     pub fn commit(&mut self) {

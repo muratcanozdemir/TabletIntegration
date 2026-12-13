@@ -19,6 +19,7 @@
 
 pub mod clock;
 pub mod decimate;
+pub mod reader;
 pub mod recorder;
 pub mod ring;
 pub mod sample;
@@ -26,6 +27,11 @@ pub mod source;
 
 #[cfg(target_os = "linux")]
 pub mod evdev_source;
+
+// Compile and run the README's Rust examples as doctests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
 
 #[cfg(test)]
 mod tests {
@@ -190,6 +196,105 @@ mod tests {
             assert!(w[1] > w[0] + Duration::from_millis(10));
         }
         assert_eq!(samples[0], Duration::from_millis(0));
+    }
+
+    // ----- Source changes and button edges --------------------------------
+
+    fn recorder() -> Recorder<MonotonicClock> {
+        Recorder::new(
+            Session::start(MonotonicClock::new()),
+            DecimationGate::default_interval(),
+            SampleRing::new(16),
+        )
+    }
+
+    fn touching(ms: u64) -> SourceFrame {
+        let mut f = frame(ms);
+        f.payload.buttons.touch = true;
+        f
+    }
+
+    #[test]
+    fn reset_source_accepts_a_restarted_clock() {
+        let mut rec = recorder();
+        rec.ingest(frame(5000));
+        assert_eq!(rec.ingest(frame(0)), Outcome::Decimated);
+        rec.reset_source();
+        assert_eq!(rec.ingest(frame(0)), Outcome::Stored { overran: false });
+    }
+
+    #[test]
+    fn button_changes_are_decimated_unless_asked_for() {
+        let mut rec = recorder();
+        rec.ingest(frame(0));
+        assert_eq!(rec.ingest(touching(1)), Outcome::Decimated);
+    }
+
+    #[test]
+    fn kept_button_changes_cover_press_and_release() {
+        let stored = Outcome::Stored { overran: false };
+        let mut rec = recorder().keep_button_changes();
+        rec.ingest(frame(0));
+        assert_eq!(rec.ingest(touching(1)), stored);
+        assert_eq!(rec.ingest(touching(2)), Outcome::Decimated);
+        assert_eq!(rec.ingest(frame(3)), stored);
+        // The forced store moved the reference: 3 + 10 is still too soon.
+        assert_eq!(rec.ingest(frame(13)), Outcome::Decimated);
+    }
+
+    // ----- Reader thread ----------------------------------------------------
+
+    #[test]
+    fn reader_delivers_everything_then_ends() {
+        let source = ReplaySource::new(vec![frame(0), frame(20), frame(40)]);
+        let reader = crate::reader::spawn(recorder(), source).unwrap();
+        let mut times = Vec::new();
+        while let Some(s) = reader.recv().unwrap() {
+            times.push(s.source_time.as_millis());
+        }
+        assert_eq!(times, [0, 20, 40]);
+    }
+
+    struct Failing(Option<SourceFrame>);
+
+    impl Source for Failing {
+        fn next_frame(&mut self) -> std::io::Result<Option<SourceFrame>> {
+            self.0
+                .take()
+                .map(Some)
+                .ok_or_else(|| std::io::Error::other("unplugged"))
+        }
+
+        fn overruns(&self) -> u64 {
+            2
+        }
+    }
+
+    #[test]
+    fn reader_reports_a_source_error_after_the_samples_and_can_be_reused() {
+        let reader = crate::reader::spawn(recorder(), Failing(Some(frame(5000)))).unwrap();
+        assert!(reader.recv().unwrap().is_some());
+        assert_eq!(reader.recv().unwrap_err().to_string(), "unplugged");
+        assert!(reader.recv().unwrap().is_none());
+        assert_eq!(reader.source_overruns(), 2);
+
+        let source = ReplaySource::new(vec![frame(0)]);
+        let reader = crate::reader::spawn(reader.into_recorder(), source).unwrap();
+        assert!(reader.recv().unwrap().is_some());
+    }
+
+    struct Panicking;
+
+    impl Source for Panicking {
+        fn next_frame(&mut self) -> std::io::Result<Option<SourceFrame>> {
+            panic!("source panicked on purpose");
+        }
+    }
+
+    #[test]
+    fn reader_does_not_hang_if_the_source_panics() {
+        let reader = crate::reader::spawn(recorder(), Panicking).unwrap();
+        assert!(reader.recv().is_err());
     }
 
     #[test]

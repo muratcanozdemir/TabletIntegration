@@ -51,14 +51,13 @@ use crate::sample::{PenButtons, PenPayload};
 use crate::source::{Source, SourceFrame};
 use evdev::raw_stream::RawDevice;
 use evdev::{
-    AbsoluteAxisCode, AttributeSetRef, Device, EventSummary, InputEvent, KeyCode,
-    SynchronizationCode,
+    AbsoluteAxisCode, AttributeSetRef, EventSummary, InputEvent, KeyCode, SynchronizationCode,
 };
 use nix::libc;
 use std::collections::VecDeque;
 use std::io;
 use std::os::fd::AsRawFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 // EVIOCSCLOCKID from <linux/input.h>; `evdev` does not expose it.
@@ -200,6 +199,13 @@ impl FrameAssembler {
     }
 }
 
+/// An input device that looks like a tablet pen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PenDevice {
+    pub path: PathBuf,
+    pub name: Option<String>,
+}
+
 /// A [`Source`] reading pen frames from an evdev device.
 pub struct EvdevSource {
     device: RawDevice,
@@ -232,19 +238,40 @@ impl EvdevSource {
         self.assembler.overruns
     }
 
-    /// Enumerate input devices and return the first that looks like a tablet pen
-    /// — i.e. it reports `ABS_X`, `ABS_Y`, `ABS_PRESSURE`, and `BTN_TOOL_PEN`.
-    /// Returns `Ok(None)` if no such device is present.
-    pub fn find_pen() -> io::Result<Option<Self>> {
-        for (path, device) in evdev::enumerate() {
-            if Self::is_pen(&device) {
-                return Self::open(path).map(Some);
+    /// List every device that looks like a tablet pen — i.e. it reports
+    /// `ABS_X`, `ABS_Y`, `ABS_PRESSURE`, and `BTN_TOOL_PEN` — ordered by event
+    /// number.
+    ///
+    /// Fails with `PermissionDenied` if no pen was found but some devices could
+    /// not be opened, since one of those may be the tablet.
+    pub fn list_pens() -> io::Result<Vec<PenDevice>> {
+        let mut nodes = Vec::new();
+        for entry in std::fs::read_dir("/dev/input")? {
+            let path = entry?.path();
+            if let Some(number) = event_number(&path) {
+                nodes.push((number, path));
             }
         }
-        Ok(None)
+        nodes.sort();
+        collect_pens(nodes.into_iter().map(|(_, path)| path), |path| {
+            let device = RawDevice::open(path)?;
+            Ok(Self::is_pen(&device).then(|| PenDevice {
+                path: path.to_owned(),
+                name: device.name().map(str::to_owned),
+            }))
+        })
     }
 
-    fn is_pen(device: &Device) -> bool {
+    /// Open the first of [`list_pens`](Self::list_pens). Returns `Ok(None)` if
+    /// there is no pen device.
+    pub fn find_pen() -> io::Result<Option<Self>> {
+        match Self::list_pens()?.first() {
+            Some(pen) => Self::open(&pen.path).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    fn is_pen(device: &RawDevice) -> bool {
         let has_axis = |a: AbsoluteAxisCode| {
             device
                 .supported_absolute_axes()
@@ -262,6 +289,39 @@ impl EvdevSource {
     }
 }
 
+/// The `N` of an `eventN` device node.
+fn event_number(path: &Path) -> Option<u32> {
+    path.file_name()?
+        .to_str()?
+        .strip_prefix("event")?
+        .parse()
+        .ok()
+}
+
+/// Probe each node, skipping ones that fail, but report permission failures
+/// when they may be the reason nothing was found.
+fn collect_pens(
+    paths: impl Iterator<Item = PathBuf>,
+    mut probe: impl FnMut(&Path) -> io::Result<Option<PenDevice>>,
+) -> io::Result<Vec<PenDevice>> {
+    let mut pens = Vec::new();
+    let mut denied = 0;
+    for path in paths {
+        match probe(&path) {
+            Ok(pen) => pens.extend(pen),
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => denied += 1,
+            Err(_) => {}
+        }
+    }
+    if pens.is_empty() && denied > 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("no readable pen device; {denied} input devices could not be opened"),
+        ));
+    }
+    Ok(pens)
+}
+
 /// Load the device's current key and axis values into the assembler.
 fn seed_from(device: &RawDevice, assembler: &mut FrameAssembler) -> io::Result<()> {
     let keys = device.get_key_state()?;
@@ -276,6 +336,10 @@ fn seed_from(device: &RawDevice, assembler: &mut FrameAssembler) -> io::Result<(
 }
 
 impl Source for EvdevSource {
+    fn overruns(&self) -> u64 {
+        self.kernel_overruns()
+    }
+
     fn next_frame(&mut self) -> io::Result<Option<SourceFrame>> {
         loop {
             if let Some(frame) = self.assembler.ready.pop_front() {
@@ -319,6 +383,26 @@ mod tests {
             .drain(..)
             .map(|frame| frame.payload.pressure)
             .collect()
+    }
+
+    #[test]
+    fn permission_errors_surface_only_when_no_pen_is_found() {
+        let denied = || io::Error::from(io::ErrorKind::PermissionDenied);
+        let pen = PenDevice {
+            path: "b".into(),
+            name: None,
+        };
+        let paths = || ["a", "b"].into_iter().map(PathBuf::from);
+
+        let found = collect_pens(paths(), |path| match path.to_str() {
+            Some("a") => Err(denied()),
+            _ => Ok(Some(pen.clone())),
+        });
+        assert_eq!(found.unwrap(), std::slice::from_ref(&pen));
+
+        let none = collect_pens(paths(), |_| Err(denied()));
+        assert_eq!(none.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert!(collect_pens(paths(), |_| Ok(None)).unwrap().is_empty());
     }
 
     #[test]
